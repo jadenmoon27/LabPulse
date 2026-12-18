@@ -1,262 +1,116 @@
 # LabPulse
 
-LabPulse is a local implementation of the WhisperChain+ assignment. It supports anonymous encrypted messages, role-based access control, moderation, and audit logging.
+LabPulse is a local messaging prototype built for the WhisperChain+ coursework assignment. It explores how a lab can let members send one encrypted compliment per round, hide the sender’s name from recipients and still let moderators act on abuse reports.
 
-## Main features
+[Project report and threat model](docs/Lab2_Report.pdf) · [Sample audit log](samples/audit_log_sample.jsonl) · [SQLite schema](schema.sql)
 
-- Sender, Recipient, Moderator, and Admin roles
-- One PulsePass per Sender per round
-- Encrypted messages stored on the server
-- Local message decryption by the Recipient
-- Recipient flagging and Moderator review
-- Anonymous source freezing after confirmed abuse
-- Audit logging without Sender identity
+## How one round works
 
-## Files
+| Role | Action | Implementation |
+| --- | --- | --- |
+| Admin | Opens a round, locks submissions and releases the queued messages. | [Round management](rounds_tokens.py) |
+| Sender | Requests one single-use PulsePass and encrypts a message for a recipient. | [Client](client.py) and [encryption](crypto_utils.py) |
+| Recipient | Decrypts a released message locally and can send an encrypted report to the moderator. | [Messaging](messaging.py) and [reporting client](moderation_client.py) |
+| Moderator | Reviews the report and can dismiss it or freeze future sends from the source. | [Moderation](moderation.py) |
 
-```text
-app.py                  Main Flask application
-auth.py                 Login and role checks
-audit.py                Audit-log writing and verification
-db.py                   Database setup
-schema.sql              SQLite schema
-rounds_tokens.py        Rounds and PulsePass issuance
-crypto_utils.py         Encryption and key functions
-messaging.py            Message routes
-moderation.py           Flagging and moderation routes
-client.py               Key setup, sending, and inbox commands
-moderation_client.py    Flagging and Moderator commands
-seed_demo.py            Demo accounts
-```
+The [Flask server](app.py) checks the [role](auth.py) of each signed-in account. The [audit log](audit.py) links events with SHA-256 hashes and omits usernames, message text and raw PulsePass values.
 
-## Setup
+**Privacy limits.** The server authenticates senders, and timing and message size remain visible. The log verifier checks consistency within a file. It cannot detect replacement of the entire file with another valid chain. Use fictional data on localhost.
 
-Create and activate the virtual environment:
+## Run the local demo
+
+Use Python 3.11 or newer, Bash and curl. Run both terminals from the repository root. Start in a fresh copy with the default paths. **Running `seed_demo.py` resets the configured database and audit log.** The key setup commands also expect new key files.
+
+### 1. Prepare the server in terminal 1
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-```
-
-Install the packages:
-
-```bash
 python -m pip install -r requirements.txt
+python - <<'PY'
+from pathlib import Path
+from secrets import token_hex
+
+template = Path(".env.example").read_text()
+with Path(".env").open("x") as env:
+    env.write(template.replace("replace-with-a-random-secret", token_hex(32)))
+PY
 ```
 
-Create the environment file:
+Verify the bundled sample before starting the server. Expect `Audit log is valid and contains 32 entries.`
 
 ```bash
-cp .env.example .env
+AUDIT_LOG_PATH=samples/audit_log_sample.jsonl python audit.py
 ```
-
-Use this format in .env:
-
-```text
-FLASK_SECRET_KEY=replace-with-a-random-secret
-DATABASE_PATH=data/labpulse.db
-AUDIT_LOG_PATH=logs/audit_log.jsonl
-```
-
-Generate a Flask secret with:
-
-```bash
-python -c 'import secrets; print(secrets.token_hex(32))'
-```
-
-Paste the result into FLASK_SECRET_KEY.
-
-## Reset the demo
-
-Delete old private-key files:
-
-```bash
-mkdir -p keys
-find keys -maxdepth 1 -type f -name '*.pem' -delete
-```
-
-Create a fresh database and demo accounts:
 
 ```bash
 python seed_demo.py
-```
-
-All demo accounts use this account password:
-
-```text
-Password123!
-```
-
-Main accounts:
-
-| Username | Role |
-|---|---|
-| pi.admin | Admin |
-| undergrad.sender | Sender |
-| phd.recipient | Recipient |
-| postdoc.moderator | Moderator |
-
-The account password logs in to the server. The private-key password is chosen during key setup and protects a local PEM file.
-
-## Start the server
-
-In Terminal 1:
-
-```bash
-source .venv/bin/activate
 python app.py
 ```
 
-The server runs at:
+### 2. Register keys in terminal 2
 
-```text
-http://127.0.0.1:5001
-```
-
-In Terminal 2:
+Keep this terminal open for the remaining steps. The seeded accounts share the demo password `Password123!`. Choose and remember a separate local password for each private key in `keys/`.
 
 ```bash
 source .venv/bin/activate
 SERVER="http://127.0.0.1:5001"
-```
-
-Check the server:
-
-```bash
 curl -sS "$SERVER/health" | python -m json.tool
-```
-
-## Demo
-
-### 1. Register the Moderator key
-
-```bash
 python client.py setup-key postdoc.moderator
-```
-
-Use Password123! as the account password. Choose a local private-key password.
-
-### 2. Register the Recipient key
-
-```bash
 python client.py setup-key phd.recipient
 ```
 
-Use Password123! as the account password. Choose a local private-key password.
+### 3. Open a round and issue a PulsePass
 
-### 3. Log in as Admin
-
-```bash
-curl -sS   -c /tmp/labpulse-admin.txt   -H "Content-Type: application/json"   -d '{
-    "username": "pi.admin",
-    "password": "Password123!"
-  }'   "$SERVER/auth/login"   | python -m json.tool
-```
-
-### 4. Open Week 1
+Use separate session cookies for the admin and sender. The first round in a fresh database has ID `1`.
 
 ```bash
-curl -sS   -b /tmp/labpulse-admin.txt   -H "Content-Type: application/json"   -d '{"label": "Week 1"}'   "$SERVER/admin/rounds"   | python -m json.tool
+cookies=$(mktemp -d)
+curl -sS -c "$cookies/admin" -H 'Content-Type: application/json' \
+  -d '{"username":"pi.admin","password":"Password123!"}' "$SERVER/auth/login"
+curl -sS -b "$cookies/admin" -H 'Content-Type: application/json' \
+  -d '{"label":"Week 1"}' "$SERVER/admin/rounds"
+
+curl -sS -c "$cookies/sender" -H 'Content-Type: application/json' \
+  -d '{"username":"undergrad.sender","password":"Password123!"}' "$SERVER/auth/login"
+curl -sS -b "$cookies/sender" -X POST "$SERVER/sender/tokens" | python -m json.tool
 ```
 
-After a fresh reset, the round ID is 1.
+### 4. Send and release the message
 
-### 5. Log in as Sender
-
-```bash
-curl -sS   -c /tmp/labpulse-sender.txt   -H "Content-Type: application/json"   -d '{
-    "username": "undergrad.sender",
-    "password": "Password123!"
-  }'   "$SERVER/auth/login"   | python -m json.tool
-```
-
-### 6. Request a PulsePass
-
-```bash
-curl -sS   -b /tmp/labpulse-sender.txt   -X POST   "$SERVER/sender/tokens"   | python -m json.tool
-```
-
-Copy the pulsepass value.
-
-### 7. Send a message
+Copy the `pulsepass` value from the last response. Enter the account password and the pass when prompted, choose the registered recipient and write a short test message.
 
 ```bash
 python client.py send undergrad.sender
 ```
 
-Enter the account password, PulsePass, Recipient number, and message.
-
-### 8. Lock and release the round
+After submission succeeds, lock the round and then release it.
 
 ```bash
-curl -sS   -b /tmp/labpulse-admin.txt   -X PATCH   -H "Content-Type: application/json"   -d '{"status": "LOCKED"}'   "$SERVER/admin/rounds/1/status"   | python -m json.tool
+curl -sS -b "$cookies/admin" -X PATCH -H 'Content-Type: application/json' \
+  -d '{"status":"LOCKED"}' "$SERVER/admin/rounds/1/status"
+curl -sS -b "$cookies/admin" -X PATCH -H 'Content-Type: application/json' \
+  -d '{"status":"RELEASED"}' "$SERVER/admin/rounds/1/status"
 ```
 
-```bash
-curl -sS   -b /tmp/labpulse-admin.txt   -X PATCH   -H "Content-Type: application/json"   -d '{"status": "RELEASED"}'   "$SERVER/admin/rounds/1/status"   | python -m json.tool
-```
+### 5. Read the message and review a test report
 
-### 9. Read the message
+Use the account password and the matching local key password for each command. Select the released message and a flag category, then review the case as the moderator. Choose **Dismiss** to leave the sender active.
 
 ```bash
 python client.py inbox phd.recipient
-```
-
-Enter the account password and the Recipient private-key password.
-
-### 10. Flag the message
-
-```bash
 python moderation_client.py flag phd.recipient
-```
-
-Select the message and category.
-
-### 11. Review the case
-
-```bash
 python moderation_client.py moderate postdoc.moderator
 ```
 
-Select the case and decision.
-
-## Audit log
-
-Verify the live audit log:
+Verify the live log in `logs/audit_log.jsonl` and remove the two temporary session files. Stop the server in terminal 1 with Ctrl+C.
 
 ```bash
 python audit.py
+rm -f "${cookies:?}/admin" "${cookies:?}/sender"
+rmdir "$cookies"
 ```
 
-The live log is stored at:
+## Implementation references
 
-```text
-logs/audit_log.jsonl
-```
-
-The submitted sample is stored at:
-
-```text
-samples/audit_log_sample.jsonl
-```
-
-The audit log does not store the Sender username, plaintext message, raw PulsePass, password, or private key.
-
-## Sources I used for coding
-Flask documentation — routes, requests, sessions, decorators, and testing
-https://flask.palletsprojects.com/
-
-Werkzeug security helpers — password hashing and password verification
-https://werkzeug.palletsprojects.com/en/stable/utils/#module-werkzeug.security
-
-Python documentation — sqlite3, secrets, hashlib, json, and pathlib
-https://docs.python.org/3/
-
-SQLite documentation — tables, constraints, foreign keys, indexes, and transactions
-https://www.sqlite.org/docs.html
-
-Python cryptography documentation — RSA, RSA-OAEP, key serialization, and AES-GCM
-https://cryptography.io/en/stable/
-
-pytest documentation — fixtures, temporary files, assertions, and exception testing
-https://docs.pytest.org/
+[Flask](https://flask.palletsprojects.com/) · [Werkzeug](https://werkzeug.palletsprojects.com/en/stable/utils/#module-werkzeug.security) · [Python](https://docs.python.org/3/) · [SQLite](https://www.sqlite.org/docs.html) · [cryptography](https://cryptography.io/en/stable/) · [pytest](https://docs.pytest.org/)
